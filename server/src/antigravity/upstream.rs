@@ -25,8 +25,12 @@ pub(crate) const GEMINI_BASE: &str = "https://generativelanguage.googleapis.com"
 /// 透传请求体上限，与生成请求一致。
 const FORWARD_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
-/// 元数据转发的总超时：客户端登录/初始化会卡在这个调用上，没有上限就是无限等。
-const METADATA_FORWARD_TIMEOUT: Duration = Duration::from_secs(20);
+/// 元数据转发单次尝试的超时：客户端登录/初始化会卡在这个调用上，没有上限就是无限等。
+const METADATA_FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
+/// 元数据转发遇到瞬时传输错误/5xx 时的最大尝试次数（含首次）。
+const MAX_METADATA_ATTEMPTS: usize = 2;
+/// 元数据瞬时失败后的重试间隔。
+const METADATA_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 enum UpstreamClient {
@@ -84,7 +88,7 @@ impl Upstream {
         }
     }
 
-    /// 生产构造：每个请求现取用户代理设置下的客户端，改代理后不需要重启网关。
+    /// 生产构造：使用托管网络客户端，应用内保存代理或系统代理变更时自动刷新，无需重启网关。
     pub(crate) fn with_clients(base: &str, clients: NetworkClients) -> Self {
         Self {
             base: base.trim_end_matches('/').to_owned(),
@@ -92,24 +96,33 @@ impl Upstream {
         }
     }
 
-    async fn client(&self) -> Result<reqwest::Client, String> {
+    /// 取一个带重建能力的出网句柄：失败后能按当前配置重试一次。
+    ///
+    /// 两条路径的客户端不同（元数据用短超时，流式透传用无总超时），但恢复语义一致。
+    async fn outbound(&self) -> Result<crate::network::OutboundClient, String> {
         match &self.client {
-            UpstreamClient::Managed(clients) => clients
-                .default_client()
-                .await
-                .map_err(|error| error.to_string()),
-            UpstreamClient::Fixed(client) => Ok(client.clone()),
+            UpstreamClient::Managed(clients) => {
+                crate::network::OutboundClient::default_client(clients.clone())
+                    .await
+                    .map_err(|error| crate::diagnostics::error_chain(&error))
+            }
+            UpstreamClient::Fixed(client) => {
+                Ok(crate::network::OutboundClient::fixed(client.clone()))
+            }
         }
     }
 
-    /// 流式透传必须用没有总超时的客户端；元数据仍走 `client()` 的短上界。
-    async fn streaming_client(&self) -> Result<reqwest::Client, String> {
+    /// 流式透传必须用没有总超时的客户端；元数据仍走 `outbound()` 的短上界。
+    async fn streaming_outbound(&self) -> Result<crate::network::OutboundClient, String> {
         match &self.client {
-            UpstreamClient::Managed(clients) => clients
-                .antigravity_client()
-                .await
-                .map_err(|error| error.to_string()),
-            UpstreamClient::Fixed(client) => Ok(client.clone()),
+            UpstreamClient::Managed(clients) => {
+                crate::network::OutboundClient::antigravity(clients.clone())
+                    .await
+                    .map_err(|error| crate::diagnostics::error_chain(&error))
+            }
+            UpstreamClient::Fixed(client) => {
+                Ok(crate::network::OutboundClient::fixed(client.clone()))
+            }
         }
     }
 
@@ -124,7 +137,17 @@ impl Upstream {
         client.request(method, format!("{base}{path_and_query}"))
     }
 
+    /// 上游基址：元数据缓存按它隔离，不同上游的同一类文档不能互相顶替。
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
     /// 原样转发，返回上游响应（可能流式）。调用方负责读体或直接回传。
+    ///
+    /// 生产路径用带重建能力的句柄：系统代理那一跳断了（Clash 更新时先停核心）时，
+    /// 缓存里的客户端仍指向没人监听的端口，没有任何路径会重建它——客户端登录后的
+    /// 每一次透传都会失败到用户手动保存一次出网设置。连接类失败时按当前配置重建并
+    /// 重发一次；请求在重发时可能已经送出去一半，但透传本身是幂等读。
     pub(crate) async fn forward(
         &self,
         method: &Method,
@@ -132,18 +155,44 @@ impl Upstream {
         headers: &HeaderMap,
         body: Bytes,
     ) -> Result<reqwest::Response, String> {
-        let client = self.streaming_client().await?;
-        let mut builder = Self::request(&client, &self.base, method, path_and_query)
+        let outbound = self.streaming_outbound().await?;
+        let client = outbound.client();
+        let mut builder = Self::request(client, &self.base, method, path_and_query)
             .headers(outbound_headers(headers));
         if !body.is_empty() {
-            builder = builder.body(body);
+            builder = builder.body(body.clone());
         }
-        builder.send().await.map_err(|error| error.to_string())
+        match builder.send().await {
+            Ok(response) => Ok(response),
+            // 只对"确定没送到上游"的连接类失败重发：超时可能已经送达并执行，重发会造成
+            // 重复副作用。重建仍然做，因为它刷新的是缓存里那条已经坏掉的路由。
+            Err(error) if !error.is_connect() => {
+                let _ = outbound.rebuild_after(&error).await;
+                Err(crate::diagnostics::error_chain(&error))
+            }
+            Err(error) => {
+                let Some(rebuilt) = outbound.rebuild_after(&error).await else {
+                    return Err(crate::diagnostics::error_chain(&error));
+                };
+                tracing::warn!(
+                    path = %path_and_query,
+                    error = %crate::diagnostics::error_chain(&error),
+                    "Antigravity passthrough failed to connect; retrying with a rebuilt client"
+                );
+                let mut retry = Self::request(&rebuilt, &self.base, method, path_and_query)
+                    .headers(outbound_headers(headers));
+                if !body.is_empty() {
+                    retry = retry.body(body);
+                }
+                retry
+                    .send()
+                    .await
+                    .map_err(|error| crate::diagnostics::error_chain(&error))
+            }
+        }
     }
 
-    /// 转发并读取 JSON。
-    ///
-    /// 上游 4xx 原样交给调用方透传；transport/超时/5xx/非法 JSON 归为可降级失败。
+    /// 转发并读取 JSON；瞬时传输/5xx 失败最多重试 1 次，4xx 原样透传。
     pub(crate) async fn forward_json(
         &self,
         method: &Method,
@@ -151,18 +200,62 @@ impl Upstream {
         headers: &HeaderMap,
         body: Bytes,
     ) -> Result<Value, ForwardJsonError> {
-        let client = self.client().await.map_err(ForwardJsonError::Transport)?;
-        let mut builder = Self::request(&client, &self.base, method, path_and_query)
+        let mut attempt = 1;
+        loop {
+            match self
+                .forward_json_once(method, path_and_query, headers, body.clone())
+                .await
+            {
+                Ok(value) => return Ok(value),
+                Err(error @ ForwardJsonError::UpstreamStatus(_)) => return Err(error),
+                Err(ForwardJsonError::Transport(message)) if attempt < MAX_METADATA_ATTEMPTS => {
+                    tracing::warn!(
+                        attempt,
+                        path = %path_and_query,
+                        error = %message,
+                        "Antigravity metadata upstream attempt failed; retrying"
+                    );
+                    attempt += 1;
+                    tokio::time::sleep(METADATA_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// 单次转发并读取 JSON。
+    ///
+    /// 上游 4xx 原样交给调用方透传；transport/超时/5xx/非法 JSON 归为可降级失败。
+    async fn forward_json_once(
+        &self,
+        method: &Method,
+        path_and_query: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+    ) -> Result<Value, ForwardJsonError> {
+        let outbound = self.outbound().await.map_err(ForwardJsonError::Transport)?;
+        let client = outbound.client();
+        let mut builder = Self::request(client, &self.base, method, path_and_query)
             .headers(outbound_headers(headers));
         if !body.is_empty() {
             builder = builder.body(body);
         }
-        let response = tokio::time::timeout(METADATA_FORWARD_TIMEOUT, builder.send())
+        let sent = tokio::time::timeout(METADATA_FORWARD_TIMEOUT, builder.send())
             .await
             .map_err(|_| {
                 ForwardJsonError::Transport("upstream metadata request timed out".to_owned())
-            })?
-            .map_err(|error| ForwardJsonError::Transport(error.to_string()))?;
+            })?;
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                // 只刷新缓存里那条已经坏掉的路由；重发交给外层 `forward_json` 的第二次
+                // 尝试，它带着完整请求体与同一份超时重走一遍。
+                let _ = outbound.rebuild_after(&error).await;
+                return Err(ForwardJsonError::Transport(
+                    crate::diagnostics::error_chain(&error),
+                ));
+            }
+        };
         let status = response.status();
         if !status.is_success() {
             if status.is_client_error() {
@@ -250,7 +343,11 @@ async fn read_bytes_limited(
     limit: usize,
 ) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| crate::diagnostics::error_chain(&error))?
+    {
         if bytes.len() + chunk.len() > limit {
             return Err(format!("upstream body exceeds {limit} bytes"));
         }
@@ -337,5 +434,58 @@ mod tests {
         assert_eq!(out["content-type"], "application/json");
         assert!(!out.contains_key("content-length"));
         assert!(!out.contains_key("content-encoding"));
+    }
+
+    #[tokio::test]
+    async fn forward_json_retries_once_after_transient_server_error() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_attempts = attempts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let current = server_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    if current == 1 {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let body = br#"{"models":{"ok":true}}"#;
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let upstream = Upstream::new(&format!("http://{address}"));
+        let value = upstream
+            .forward_json(
+                &Method::POST,
+                "/v1internal:fetchAvailableModels",
+                &HeaderMap::new(),
+                Bytes::from_static(b"{}"),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("transient 503 should succeed on retry: {error}"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(value["models"]["ok"], true);
     }
 }

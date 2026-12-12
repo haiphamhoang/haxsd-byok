@@ -40,6 +40,7 @@ pub struct AntigravityModelStatus {
     pub enabled: bool,
     pub orchestrator: bool,
     pub executor: bool,
+    pub has_context_window: bool,
 }
 
 #[derive(Clone)]
@@ -172,7 +173,7 @@ impl AntigravityService {
 
     pub async fn status(&self) -> Result<AntigravityStatus> {
         let settings = self.inner.store.antigravity_settings().await?;
-        let models = self.inner.store.models().await?;
+        let models = self.inner.store.model_status_summaries().await?;
         let hub_exe = host::detect_install()
             .hub_exe
             .map(|path| path.display().to_string());
@@ -297,6 +298,37 @@ impl AntigravityService {
         }
         let catalog = AntigravityCatalog::from_configs(&models, &bindings);
         if catalog.models.is_empty() {
+            let missing_window: Vec<String> = models
+                .iter()
+                .filter(|model| {
+                    let role_ready = if bindings.is_empty() {
+                        true
+                    } else {
+                        bindings.iter().any(|binding| {
+                            binding.model_hash == model.model_hash
+                                && binding.enabled
+                                && (binding.orchestrator || binding.executor)
+                        })
+                    };
+                    role_ready && !super::source::has_valid_context_window(model)
+                })
+                .map(|model| {
+                    let name = model.display_name.trim();
+                    if name.is_empty() {
+                        model.model_id.clone()
+                    } else {
+                        name.to_owned()
+                    }
+                })
+                .collect();
+            if !missing_window.is_empty() {
+                return Err(Error::Config(format!(
+                    "Antigravity models require a configured context window ({}..={} tokens): {}",
+                    super::model::MIN_CONTEXT_WINDOW_TOKENS,
+                    super::model::MAX_CONTEXT_WINDOW_TOKENS,
+                    missing_window.join(", "),
+                )));
+            }
             return Err(Error::Config(
                 "Antigravity gateway needs at least one model; add a model or select a binding"
                     .into(),
@@ -368,7 +400,7 @@ async fn stop_running(running: Running) {
 
 fn build_status(
     settings: &AntigravitySettings,
-    models: &[crate::model::ModelConfig],
+    models: &[crate::store::ModelStatusSummary],
     state: &State,
     hub_exe: Option<String>,
 ) -> AntigravityStatus {
@@ -409,6 +441,9 @@ fn build_status(
                 executor: binding
                     .map(|binding| binding.executor)
                     .unwrap_or(default_allowed),
+                has_context_window: super::source::has_valid_context_window_tokens(
+                    model.context_window_tokens,
+                ),
             }
         })
         .collect();
@@ -482,7 +517,40 @@ mod tests {
             .unwrap();
         let model_hash = store.models().await.unwrap()[0].model_hash.clone();
         let port = free_port().await;
-        let service = service(store.clone());
+
+        let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use axum::response::IntoResponse;
+
+            let router =
+                axum::Router::new().fallback(|request: axum::extract::Request| async move {
+                    match request.uri().path() {
+                        "/v1internal:fetchAvailableModels" => axum::Json(serde_json::json!({
+                            "models": {
+                                "gemini-native": {
+                                    "model": "MODEL_PLACEHOLDER_M10",
+                                    "displayName": "Gemini Native"
+                                }
+                            },
+                            "groupedModels": {},
+                        }))
+                        .into_response(),
+                        _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                });
+            let _ = axum::serve(upstream_listener, router).await;
+        });
+
+        let service = AntigravityService {
+            inner: Arc::new(Inner {
+                store: store.clone(),
+                provider: Arc::new(FakeProvider),
+                clients: NetworkClients::new(store),
+                upstream_base: Some(format!("http://{upstream_addr}")),
+                state: Mutex::new(State::default()),
+            }),
+        };
 
         let status = service
             .update(AntigravitySettings {
@@ -511,6 +579,10 @@ mod tests {
             .json()
             .await
             .unwrap();
+        assert!(
+            catalog["models"].get("gemini-native").is_some(),
+            "原生目录条目必须保留: {catalog}"
+        );
         assert!(
             catalog["models"]
                 .get(format!("haxsd/{model_hash}"))
@@ -667,6 +739,97 @@ mod tests {
         let running = state.running.as_ref().expect("gateway keeps running");
         assert!(running.gateway.catalog().models.is_empty());
         assert!(state.last_error.is_some());
+        drop(state);
+        service.stop().await;
+    }
+
+    #[tokio::test]
+    async fn status_reports_missing_context_window_and_update_explains_it() {
+        let (_directory, store) = test_store().await;
+        let mut config = test_config("ignored", "gpt-6.2-astra");
+        config.context_window_tokens = None;
+        store
+            .create_model(&config.config_input("gpt-6.2-astra".into(), 0))
+            .await
+            .unwrap();
+        let model_hash = store.models().await.unwrap()[0].model_hash.clone();
+        let service = service(store);
+
+        let status = service.status().await.unwrap();
+        assert_eq!(status.models.len(), 1);
+        assert!(!status.models[0].has_context_window);
+
+        let error = service
+            .update(AntigravitySettings {
+                enabled: true,
+                port: free_port().await,
+                bindings: vec![AntigravityBinding::both(model_hash)],
+            })
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("Antigravity models require a configured context window"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("gpt-6.2-astra"),
+            "missing model name should be included: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_missing_context_window_exposes_valid_models() {
+        let (_directory, store) = test_store().await;
+        let mut invalid = test_config("invalid", "No Window");
+        invalid.context_window_tokens = None;
+        store
+            .create_model(&invalid.config_input("No Window".into(), 0))
+            .await
+            .unwrap();
+        store
+            .create_model(
+                &test_config("valid", "With Window").config_input("With Window".into(), 1),
+            )
+            .await
+            .unwrap();
+        let saved = store.models().await.unwrap();
+        let bindings = saved
+            .iter()
+            .map(|model| AntigravityBinding::both(model.model_hash.clone()))
+            .collect();
+        let service = service(store);
+        let port = free_port().await;
+
+        let status = service
+            .update(AntigravitySettings {
+                enabled: true,
+                port,
+                bindings,
+            })
+            .await
+            .unwrap();
+        assert!(status.listening);
+        let invalid_status = status
+            .models
+            .iter()
+            .find(|model| model.display_name == "No Window")
+            .unwrap();
+        let valid_status = status
+            .models
+            .iter()
+            .find(|model| model.display_name == "With Window")
+            .unwrap();
+        assert!(!invalid_status.has_context_window);
+        assert!(valid_status.has_context_window);
+
+        let state = service.inner.state.lock().await;
+        let running = state.running.as_ref().expect("gateway running");
+        assert_eq!(running.gateway.catalog().models.len(), 1);
+        assert_eq!(
+            running.gateway.catalog().models[0].display_name,
+            "With Window"
+        );
         drop(state);
         service.stop().await;
     }

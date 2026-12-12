@@ -54,7 +54,7 @@ const models: Model[] = [
   createModel({ hash: "mock-mistral-small", order: 16, name: "Mistral Small", type: "openai", url: "https://api.mistral.ai", modelId: "mistral-small-latest", endpoint: "/v1/chat/completions" }),
 ];
 
-const calls: LlmCall[] = Array.from({ length: 24 }, (_, index) => {
+let calls: LlmCall[] = Array.from({ length: 24 }, (_, index) => {
   const model = models[index % models.length];
   const failed = index === 7 || index === 19;
   return {
@@ -310,8 +310,13 @@ function antigravityModelStatuses() {
       enabled: binding?.enabled ?? defaultAllowed,
       orchestrator: binding?.orchestrator ?? defaultAllowed,
       executor: binding?.executor ?? defaultAllowed,
+      hasContextWindow: isValidAntigravityWindow(model.context_window_tokens),
     };
   });
+}
+
+function isValidAntigravityWindow(tokens: number | null | undefined): boolean {
+  return typeof tokens === "number" && tokens >= 4096 && tokens <= 10_000_000;
 }
 
 function antigravityStatus(): AntigravityStatus {
@@ -363,9 +368,18 @@ export function installDemoApi() {
           return fail("all Antigravity bindings reference deleted models; re-apply the plugin");
         }
         const selected = existingBindings.length
-          ? existingBindings.filter((binding) => binding.enabled && (binding.orchestrator || binding.executor))
+          ? models.filter((model) => existingBindings.some((binding) => (
+            binding.modelHash === model.model_hash
+            && binding.enabled
+            && (binding.orchestrator || binding.executor)
+          )))
           : models;
         if (!selected.length) return fail("Antigravity gateway needs at least one model; add a model or select a binding");
+        const validModels = selected.filter((model) => isValidAntigravityWindow(model.context_window_tokens));
+        if (!validModels.length) {
+          const names = selected.map((model) => model.display_name.trim() || model.model_id).join(", ");
+          return fail(`Antigravity models require a configured context window (4096..=10000000 tokens): ${names}`);
+        }
         if (antigravityBusyPorts.includes(next.port)) {
           return fail(`Antigravity gateway cannot listen on 127.0.0.1:${next.port}: (os error 10048)`);
         }
@@ -398,8 +412,10 @@ export function installDemoApi() {
     }
     if (path === "/overview") return json(createOverview(url.searchParams));
     if (path === "/llm-calls") return json(calls);
+    if (path === "/llm-calls/page") return json(createCallPage(url.searchParams));
     if (path.startsWith("/llm-calls/")) return json(createCallDetail(path.slice("/llm-calls/".length)));
     if (path === "/harness/cursor/status") return json(harnessStatus);
+    if (path === "/harness/cursor/launch") return json(harnessStatus);
     if (path === "/harness/cursor/ca/initialize") return json(harnessStatus);
     if (path === "/harness/cursor/mode") {
       const mode = ((body as { mode?: unknown } | null)?.mode ?? "official") as CursorMode;
@@ -667,26 +683,27 @@ export function installDemoApi() {
       // 里的东西，只有 web_cache 作用域清它——两者分开，与真实服务端一致。
       if (scope === "web_cache") {
         storage = { ...storage, web_cache_bytes: 0, web_cache_files: 0 };
+      } else if (scope === "calls") {
+        calls = [];
+        storage = {
+          ...storage,
+          call_record_bytes: 0,
+          call_detail_bytes: 0,
+          observability_bytes: 0,
+          call_count: 0,
+          trace_count: 0,
+          database_used_bytes: Math.max(0, storage.database_used_bytes - storage.observability_bytes),
+          database_free_bytes: storage.database_free_bytes + storage.observability_bytes,
+        };
       } else {
-        const released = scope === "all" ? storage.observability_bytes : storage.call_detail_bytes;
-        storage = scope === "all"
-          ? {
-            ...storage,
-            call_record_bytes: 0,
-            call_detail_bytes: 0,
-            observability_bytes: 0,
-            call_count: 0,
-            trace_count: 0,
-            database_used_bytes: storage.database_used_bytes - released,
-            database_free_bytes: storage.database_free_bytes + released,
-          }
-          : {
-            ...storage,
-            call_detail_bytes: 0,
-            observability_bytes: storage.call_record_bytes,
-            database_used_bytes: storage.database_used_bytes - released,
-            database_free_bytes: storage.database_free_bytes + released,
-          };
+        const released = storage.call_detail_bytes;
+        storage = {
+          ...storage,
+          call_detail_bytes: 0,
+          observability_bytes: storage.call_record_bytes,
+          database_used_bytes: Math.max(0, storage.database_used_bytes - released),
+          database_free_bytes: storage.database_free_bytes + released,
+        };
       }
       return json(storage);
     }
@@ -851,6 +868,65 @@ function createCallDetail(id: string): CallDetail {
     cursor_trace: null,
     compaction: null,
   };
+}
+
+/** 演示里的服务端分页：筛选口径与后端一致，统计覆盖全匹配集而不是当页。 */
+function createCallPage(params: URLSearchParams) {
+  const limit = clampInt(params.get("limit"), 50, 1, 200);
+  const offset = clampInt(params.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
+  const client = params.get("client");
+  const status = params.get("status");
+  const route = params.get("route");
+  const model = params.get("model");
+  const from = params.get("from_ms");
+  const to = params.get("to_ms");
+  const term = params.get("q")?.trim().toLowerCase() || "";
+
+  const matchesStatus = (call: LlmCall) => status === "completed" ? call.status === "completed"
+    : status === "failed" ? call.status === "failed" || call.status === "error"
+    : status === "other" ? call.status !== "completed" && call.status !== "failed" && call.status !== "error"
+    : true;
+
+  const base = calls.filter((call) => {
+    if (client && call.client_source !== client) return false;
+    if (!matchesStatus(call)) return false;
+    if (route === "byok" && call.route !== "local_byok") return false;
+    if (route === "official" && call.route !== "cursor_official") return false;
+    if (from && call.created_at_ms < Number(from)) return false;
+    if (to && call.created_at_ms > Number(to)) return false;
+    if (term && ![call.display_name, call.model_id, call.call_id, call.conversation_id, call.status]
+      .some((field) => String(field ?? "").toLowerCase().includes(term))) return false;
+    return true;
+  });
+  // 模型下拉完全不受筛选影响（与后端一致）：下拉跟着筛选走时，选中值一旦不在其中就会被前端静默改回「全部」。
+  const modelOptions = [...new Map(calls.map((call) => [call.model_hash ?? call.model_id, call.display_name || call.model_id])).entries()]
+    .map(([value, label]) => ({ value, label }));
+  const matched = model ? base.filter((call) => (call.model_hash ?? call.model_id) === model) : base;
+  const durations = matched.map((call) => call.duration_ms).filter((value): value is number => value !== null);
+  const ttfb = matched.map((call) => call.ttfb_ms).filter((value): value is number => value !== null);
+  const average = (values: number[]) => values.length > 0 ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+
+  return {
+    items: matched.slice(offset, offset + limit),
+    total: matched.length,
+    limit,
+    offset,
+    summary: {
+      calls: matched.length,
+      completed: matched.filter((call) => call.status === "completed").length,
+      average_duration_ms: average(durations),
+      average_ttfb_ms: average(ttfb),
+      total_tokens: matched.reduce((sum, call) => sum + (call.total_tokens ?? 0), 0),
+    },
+    models: modelOptions,
+  };
+}
+
+function clampInt(raw: string | null, fallback: number, min: number, max: number) {
+  if (raw === null || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
 }
 
 async function readBody(input: RequestInfo | URL, init?: RequestInit): Promise<unknown> {

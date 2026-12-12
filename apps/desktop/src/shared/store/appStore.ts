@@ -33,6 +33,8 @@ export type AppSnapshot = {
   cursorBusy: boolean;
   pluginRuntime: PluginRuntimeStatus | null;
   plugins: PluginDescriptor[];
+  /** 每次发起整库刷新时递增：CallsPage 等独立分页视图据此响应右上角全局刷新。 */
+  refreshSeq: number;
 };
 
 /**
@@ -78,6 +80,7 @@ let snapshot: AppSnapshot = {
   cursorBusy: false,
   pluginRuntime: null,
   plugins: [],
+  refreshSeq: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -189,7 +192,7 @@ export const appStore = {
     const controller = new AbortController();
     refreshController = controller;
     const { signal } = controller;
-    update({ busy: true, error: null });
+    update({ busy: true, error: null, refreshSeq: snapshot.refreshSeq + 1 });
     const results = await Promise.allSettled([
       api.models(signal),
       api.calls(signal),
@@ -339,6 +342,21 @@ export const appStore = {
     try { update({ cursorHarness: await api.setCursorMode(mode, force) }); }
     catch (cause) { update({ error: cause instanceof Error ? cause.message : String(cause) }); }
     finally { update({ cursorBusy: false }); }
+  },
+  /**
+   * 由本应用带着本机代理环境变量启动（或重启）Cursor，返回是否成功。
+   *
+   * 错误既要进全局 `error` 条，也要回给调用方：按钮那一步在失败时要保持对话框关闭、让用户自己决定重试。
+   */
+  async launchCursor(restart = true) {
+    update({ cursorBusy: true, error: null });
+    try {
+      update({ cursorHarness: await api.launchCursor(restart) });
+      return true;
+    } catch (cause) {
+      update({ error: cause instanceof Error ? cause.message : String(cause) });
+      return false;
+    } finally { update({ cursorBusy: false }); }
   },
   async createModels(models: ModelInput[]) {
     update({ cursorBusy: true, error: null });

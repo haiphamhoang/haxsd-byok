@@ -1082,26 +1082,65 @@ async fn image_part(
     }
 }
 
+/// 图片 URL 不得落到 RFC 6890 里的保留/特殊用途网段。
+///
+/// 只挡私有网段与回环是不够的：`0.0.0.0/8`、运营商级 NAT 之外的几种"文档/基准"网段、
+/// `198.18.0.0/15` 这类用于设备间链路测试的地址、以及 `240.0.0.0/4` 保留段在某些栈上
+/// 会被路由到本机或内网设备。判据取自 IANA 的 IPv4/IPv6 特殊用途地址注册表。
 fn is_disallowed_image_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+                // 0.0.0.0/8：本网络，不少栈把它解释成本机。
+                || octets[0] == 0
+                // 192.0.0.0/24：IETF 协议分配。
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                // 192.0.2.0/24、198.51.100.0/24、203.0.113.0/24：文档示例网段。
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+                || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+                || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+                // 198.18.0.0/15：网络设备基准测试。
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+                // 100.64.0.0/10：运营商级 NAT。
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+                // 240.0.0.0/4：保留段（含已弃用的 255.255.255.255 广播）。
+                || octets[0] >= 240
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_disallowed_image_ip(std::net::IpAddr::V4(mapped));
             }
+            let segments = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // fc00::/7 唯一本地地址。
+                || (segments[0] & 0xfe00) == 0xfc00
+                // fe80::/10 链路本地。
+                || (segments[0] & 0xffc0) == 0xfe80
+                // ::/96 已弃用的 IPv4-compatible 地址（含 ::1 之外的 IPv4 投影）。
+                || segments[..6] == [0, 0, 0, 0, 0, 0]
+                // 64:ff9b::/96 与 64:ff9b:1::/48：NAT64 翻译前缀，可以指回内网。
+                || (segments[0] == 0x0064
+                    && segments[1] == 0xff9b
+                    && (segments[2] == 0 || segments[2] == 1))
+                // 100::/64 丢弃前缀。
+                || (segments[0] == 0x0100
+                    && segments[1] == 0
+                    && segments[2] == 0
+                    && segments[3] == 0)
+                // 2001:db8::/32 文档网段。
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                // 2001:2::/48 基准测试。
+                || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
+                // fec0::/10 弃用的站点本地地址。
+                || (segments[0] & 0xffc0) == 0xfec0
         }
     }
 }
@@ -1111,13 +1150,15 @@ tokio::task_local! {
     pub(super) static ALLOW_LOOPBACK_IMAGE_URL_FOR_TEST: bool;
 }
 
-async fn validate_public_image_url(parsed: &reqwest::Url) -> Result<(), ApiError> {
+async fn validate_public_image_url(
+    parsed: &reqwest::Url,
+) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, ApiError> {
     #[cfg(test)]
     if ALLOW_LOOPBACK_IMAGE_URL_FOR_TEST
         .try_with(|allowed| *allowed)
         .unwrap_or(false)
     {
-        return Ok(());
+        return Ok(None);
     }
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(ApiError::invalid("image URL must use http or https"));
@@ -1131,26 +1172,36 @@ async fn validate_public_image_url(parsed: &reqwest::Url) -> Result<(), ApiError
     {
         return Err(ApiError::invalid("image URL must not target localhost"));
     }
+    // 字面 IP 没有 DNS 可被重绑，所以不需要钉住解析结果；仍然禁重定向。
     if let Ok(ip) = normalized.parse::<std::net::IpAddr>() {
         if is_disallowed_image_ip(ip) {
             return Err(ApiError::invalid(
                 "image URL must not target private or loopback networks",
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
-    if let Some(port) = parsed.port_or_known_default() {
-        if let Ok(addrs) = tokio::net::lookup_host((normalized, port)).await {
-            for addr in addrs {
-                if is_disallowed_image_ip(addr.ip()) {
-                    return Err(ApiError::invalid(
-                        "image URL must not resolve to private or loopback networks",
-                    ));
-                }
-            }
+    // 域名：这次解析出的地址既要校验、也要钉给 reqwest，否则校验与真正连接会各解析
+    // 一次，中间那段就是 DNS rebinding 的窗口。解析失败也不放行——以前静默放行等于
+    // 让一个临时性故障变成一次未校验的请求。
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| ApiError::invalid("image URL must include a valid port"))?;
+    let addrs = tokio::net::lookup_host((normalized, port))
+        .await
+        .map_err(|error| ApiError::invalid(format!("image URL host resolution failed: {error}")))?
+        .collect::<Vec<_>>();
+    if addrs.is_empty() {
+        return Err(ApiError::invalid("image URL host resolved to no addresses"));
+    }
+    for addr in &addrs {
+        if is_disallowed_image_ip(addr.ip()) {
+            return Err(ApiError::invalid(
+                "image URL must not resolve to private or loopback networks",
+            ));
         }
     }
-    Ok(())
+    Ok(Some((normalized.to_owned(), addrs)))
 }
 
 /// 下载 URL 图片。共享消息类型只存字节，没有 URL 形态，所以这里必须把图片取回来——
@@ -1158,17 +1209,25 @@ async fn validate_public_image_url(parsed: &reqwest::Url) -> Result<(), ApiError
 async fn fetch_image(clients: &NetworkClients, url: &str) -> Result<(String, Vec<u8>), ApiError> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|error| ApiError::invalid(format!("invalid image URL: {error}")))?;
-    validate_public_image_url(&parsed).await?;
-    let client = clients
-        .default_client()
-        .await
-        .map_err(|error| models::internal(error.to_string()))?;
+    let pinned = validate_public_image_url(&parsed).await?;
+    let client = match &pinned {
+        Some((host, addrs)) => clients.image_fetch_client(host, addrs).await,
+        None => clients.image_fetch_client("", &[]).await,
+    }
+    .map_err(|error| models::internal(error.to_string()))?;
     let response = client
         .get(parsed)
         .timeout(IMAGE_FETCH_TIMEOUT)
         .send()
         .await
         .map_err(|error| ApiError::invalid(format!("image download failed: {error}")))?;
+    // 客户端禁了重定向：3xx 原样回来时不能当成图片，也不能跟着跳到未校验的地址。
+    if response.status().is_redirection() {
+        return Err(ApiError::invalid(format!(
+            "image URL redirected with HTTP {}",
+            response.status()
+        )));
+    }
     if !response.status().is_success() {
         return Err(ApiError::invalid(format!(
             "image download returned HTTP {}",
@@ -1937,6 +1996,64 @@ mod tests {
 
     fn clients(store: &Store) -> NetworkClients {
         NetworkClients::new(store.clone())
+    }
+
+    /// RFC 6890 的保留/特殊用途网段一律拒绝；真实公网地址必须放行。
+    ///
+    /// 只挡私有网段与回环时，`0.0.0.0`、文档网段、NAT64 前缀这些地址会漏过去：
+    /// 一部分栈把它们解释成本机或内网设备。
+    #[test]
+    fn image_urls_reject_reserved_and_special_purpose_networks() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let disallowed_v4 = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "172.16.0.1",
+            "192.0.0.8",
+            "192.0.2.5",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "198.51.100.7",
+            "203.0.113.9",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+        ];
+        for value in disallowed_v4 {
+            let ip = IpAddr::V4(value.parse::<Ipv4Addr>().unwrap());
+            assert!(is_disallowed_image_ip(ip), "{value} 必须被拒绝");
+        }
+
+        let disallowed_v6 = [
+            "::",
+            "::1",
+            "::192.168.1.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::808:808",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+        ];
+        for value in disallowed_v6 {
+            let ip = IpAddr::V6(value.parse::<Ipv6Addr>().unwrap());
+            assert!(is_disallowed_image_ip(ip), "{value} 必须被拒绝");
+        }
+
+        for value in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            let ip: IpAddr = value.parse().unwrap();
+            assert!(!is_disallowed_image_ip(ip), "{value} 不能误伤");
+        }
     }
 
     #[tokio::test]
@@ -3057,5 +3174,38 @@ mod tests {
 
         let corrupted_b64 = STANDARD.encode(format!("{CHAT_REPLAY_PREFIX}{{not-json").as_bytes());
         assert!(decode_cross_provider_replay(&corrupted_b64).is_none());
+    }
+
+    /// 客户端禁了重定向：302 指向别处时必须报错，而不能跟着跳到未校验的地址。
+    #[tokio::test]
+    async fn image_fetch_rejects_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_directory, store, _settings) = fixture().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/redirect.png", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/secret.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let error = ALLOW_LOOPBACK_IMAGE_URL_FOR_TEST
+            .scope(true, fetch_image(&clients(&store), &url))
+            .await
+            .expect_err("a redirecting image URL must be rejected");
+        assert!(
+            error.message.contains("redirected"),
+            "unexpected error: {}",
+            error.message
+        );
+        server.await.unwrap();
     }
 }

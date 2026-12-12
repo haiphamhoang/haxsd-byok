@@ -139,6 +139,13 @@ pub struct SetMode {
     pub force: bool,
 }
 
+/// 启动（或重启）客户端。只决定要不要先结束正在跑的那一个，代理地址由当前模式决定。
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub struct LaunchCursor {
+    #[serde(default)]
+    pub restart: bool,
+}
+
 #[derive(Clone)]
 pub struct CursorHarness {
     inner: Arc<Inner>,
@@ -271,11 +278,8 @@ impl CursorHarness {
                 }
             }
             let foreign_configuration = settings::proxy_configuration_is_foreign()?;
-            // 这里每个状态刷新都全表读一次模型，只为 `.len()`（`ModelConfig` 里还带着明文
-            // api_key）。计数方法应当在 `store/models.rs`——`store/**` 不归本模块，交接给
-            // store 所有者：加 `pub async fn model_count(&self) -> Result<usize>`（`SELECT COUNT(*)`），
-            // 这边换成一行调用即可。
-            let configured_models = self.inner.store.models().await?.len();
+            // 状态刷新是每几秒一次的热路径：只数一行，不要把带明文 api_key 的全表读出来。
+            let configured_models = self.inner.store.model_count().await?;
             (mode, ca, foreign_configuration, configured_models)
         };
         let enabled_models = configured_models;
@@ -350,6 +354,54 @@ impl CursorHarness {
                 self.enter_official(previous).await?;
             }
             self.inner.store.set_cursor_mode(mode).await?;
+        }
+        self.status().await
+    }
+
+    /// 以本机代理（或官方模式的"不带代理"）启动 Cursor，可选地先结束正在运行的那个。
+    ///
+    /// 为什么需要这个入口，而不是让用户自己双击：Cursor 3.33 起把模型请求交给 Agent Host
+    /// 守护进程，守护进程首推时可能还没拿到 Electron 侧算好的代理路由（异步加载），这时它只看
+    /// 环境变量。我们写的 `settings.json` 只影响 Electron 那一层——原生启动没有代理环境变量，
+    /// 守护进程就直连官方，首轮请求被我们认成"未知模型"。带 `HTTPS_PROXY` 启动能从根上避开
+    /// 这个竞态；而这件事用户自己做不了（桌面快捷方式不传变量），所以由我们代劳。
+    ///
+    /// 与 `set_mode` 一样持 `transition` 锁：启动和"切换模式的副作用"必须串行，否则刚结束旧进程
+    /// 、模式刚好切到官方，就会用一份已经作废的代理地址把客户端拉起来。
+    pub async fn launch_cursor(&self, restart: bool) -> Result<CursorHarnessStatus> {
+        {
+            let _transition = self.inner.transition.lock().await;
+            let mode = self.inner.store.cursor_mode().await?;
+            let proxy_url = {
+                let proxy = self.inner.proxy.lock().await;
+                proxy.url()
+            };
+            // 接管模式没有代理地址时启动没有意义：客户端会走一个不存在的端口，比不开更糟。
+            // 官方模式反而必须不带代理启动，所以两种情况按 mode 分开判断。
+            let target_proxy = if mode.takes_over() {
+                Some(proxy_url.ok_or_else(|| {
+                    Error::Config(
+                        "the local Cursor proxy is not running; enable local or mixed mode first"
+                            .into(),
+                    )
+                })?)
+            } else {
+                None
+            };
+            // 先探测、后结束：探测失败（绿色版、非标准安装位置、`HAXSD_BYOK_CURSOR_PATH`
+            // 指错）时一个进程都还没动，用户手上的 Cursor 还在；反过来的顺序会让失败变成
+            // "已经关掉、没能启动"。
+            let executable = process::resolve_cursor_executable()?;
+            if restart {
+                process::terminate_cursor().await?;
+            }
+            process::launch_executable(&executable, target_proxy.as_deref()).await?;
+            tracing::info!(
+                mode = ?mode,
+                proxy = target_proxy.as_deref().unwrap_or("direct"),
+                executable = %executable.display(),
+                "launched the Cursor desktop application"
+            );
         }
         self.status().await
     }
@@ -478,6 +530,15 @@ impl CursorHarness {
         self.inner.shutting_down.store(true, Ordering::Release);
         // 与读状态的补齐互斥：退出时撤掉的东西不能被一次并发刷新又补回来。
         let _transition = self.inner.transition.lock().await;
+        let proxy_running = self.inner.proxy.lock().await.running();
+        if should_terminate_cursor_on_shutdown(manages_settings(), proxy_running) {
+            if let Err(error) = process::terminate_cursor().await {
+                tracing::warn!(
+                    error = %crate::diagnostics::error_chain(&error),
+                    "failed to terminate Cursor during shutdown"
+                );
+            }
+        }
         if manages_settings() {
             // 先撤账号：即使下面写配置失败（文件被占、解析不了），也不会留下
             // "假账号 + 没有代理"这个最坏组合。
@@ -505,6 +566,13 @@ fn reject_isolated_integration() -> Result<()> {
 /// 绿色版同样设置了该变量（数据落程序目录），但它对用户目录的接管是正常功能，不能跳过。
 fn manages_settings() -> bool {
     !crate::config::isolated_data_dir_mode()
+}
+
+/// 退出时是否联动关闭 Cursor：只在本应用负责真实用户目录、且代理确实在跑
+/// （说明处于接管态，Cursor 及其守护进程可能指向即将停止的本机端口）时才关。
+/// 官方模式与测试用的隔离数据目录绝不动用户的 Cursor。
+fn should_terminate_cursor_on_shutdown(manages_settings: bool, proxy_running: bool) -> bool {
+    manages_settings && proxy_running
 }
 
 /// 读状态时是否允许收敛。
@@ -766,5 +834,13 @@ mod tests {
         assert!(!CursorMode::Official.takes_over());
         assert!(CursorMode::Local.takes_over());
         assert!(CursorMode::Mixed.takes_over());
+    }
+
+    #[test]
+    fn shutdown_terminates_cursor_only_when_taking_over_real_user_dir() {
+        assert!(should_terminate_cursor_on_shutdown(true, true));
+        assert!(!should_terminate_cursor_on_shutdown(true, false));
+        assert!(!should_terminate_cursor_on_shutdown(false, true));
+        assert!(!should_terminate_cursor_on_shutdown(false, false));
     }
 }

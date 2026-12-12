@@ -17,7 +17,7 @@ use crate::{
     },
     model::{
         CanonicalMessage, ContentPart, ConversationId, MessageContent, Origin, PreparedRun,
-        PromptSpec, Role, RunAction, RunId, RunKind, ToolCallContent, ToolResult,
+        PromptSpec, Role, RunAction, RunId, RunKind, ToolCallContent, ToolDefinition, ToolResult,
         ToolResultContent, ToolRoundId,
     },
     store::{BlobId, Store},
@@ -35,6 +35,12 @@ struct ActionProjection {
     starts_turn: bool,
     compacting: bool,
     background_completion: bool,
+    /// 客户端显式携带**空** `conversation_state` 时，是否应当回退到会话空根。
+    ///
+    /// 只有普通用户消息（编辑第 0 轮重发，`engine.cjs::iQ` 路径①）有这个语义。
+    /// 后台完成、执行计划、`/summarize` 即使 state 为空也保留已有历史：把它们的空 state
+    /// 当成"重写历史"会把整段对话叉到一个空根上。
+    rewinds_on_empty_state: bool,
 }
 
 pub struct CursorRunContext {
@@ -141,6 +147,7 @@ pub(crate) async fn prepare(
         starts_turn,
         compacting,
         background_completion,
+        rewinds_on_empty_state,
     } = action(request)?;
     // C02：新用户动作携带的 pending 调用真实结果。只有客户端把 checkpoint 里那一个
     // pending 批次的每个调用都显式收尾时才接管；缺一条就保留原有行为，不凭空补结果。
@@ -226,6 +233,11 @@ pub(crate) async fn prepare(
             });
             store.import_checkpoint(&conversation_id, messages).await?
         }
+        // 客户端显式携带空 conversation_state 发起的**普通用户消息**新 turn（如编辑第 0 轮重发）：
+        // 回退到会话空根，而不是沿用本地已有历史头。后台完成、执行计划、`/summarize` 即使带了
+        // 空 state 也保留已有历史（`rewinds_on_empty_state`）；ResumeAction（starts_turn == false）
+        // 保持原语义。
+        Some(_) if rewinds_on_empty_state => store.import_checkpoint(&conversation_id, &[]).await?,
         Some(_) | None => store.ensure_conversation(&conversation_id).await?,
     };
     let base_checkpoint_id = match input_id.as_deref() {
@@ -416,6 +428,7 @@ pub(crate) async fn prepare(
     let exec = exec_context(
         request,
         &request_context,
+        &dynamic,
         &conversation_id,
         &model.model_id,
         subagents_disabled,
@@ -693,6 +706,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
             starts_turn: false,
             compacting: false,
             background_completion: false,
+            rewinds_on_empty_state: false,
         });
     };
     match action {
@@ -721,6 +735,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
                     starts_turn: false,
                     compacting: true,
                     background_completion: false,
+                    rewinds_on_empty_state: false,
                 });
             }
             let mut context = action
@@ -747,6 +762,9 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
                 starts_turn: true,
                 compacting: false,
                 background_completion: false,
+                // 唯一会把空 `conversation_state` 读成"回退到空根"的分支：客户端编辑
+                // 第 0 轮重发时下发空 state（`engine.cjs::iQ` 路径①）。
+                rewinds_on_empty_state: true,
             })
         }
         pb::conversation_action::Action::BackgroundTaskCompletionAction(action) => {
@@ -762,6 +780,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
                     starts_turn: false,
                     compacting: false,
                     background_completion: false,
+                    rewinds_on_empty_state: false,
                 });
             };
             let event_id = projection.turn_user.message_id.clone();
@@ -774,6 +793,8 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
                 starts_turn: true,
                 compacting: false,
                 background_completion: true,
+                // 后台完成事件推不出"用户要重写历史"的意图：空 state 时保留已有历史。
+                rewinds_on_empty_state: false,
             })
         }
         pb::conversation_action::Action::ExecutePlanAction(action) => execute_plan(action),
@@ -786,6 +807,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
             starts_turn: false,
             compacting: true,
             background_completion: false,
+            rewinds_on_empty_state: false,
         }),
         _ => Ok(ActionProjection {
             mode,
@@ -796,6 +818,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
             starts_turn: false,
             compacting: false,
             background_completion: false,
+            rewinds_on_empty_state: false,
         }),
     }
 }
@@ -845,12 +868,23 @@ fn execute_plan(action: &pb::ExecutePlanAction) -> Result<ActionProjection> {
         starts_turn: true,
         compacting: false,
         background_completion: false,
+        // 执行计划事件同样推不出"重写历史"的意图：空 state 时保留已有历史。
+        rewinds_on_empty_state: false,
     })
 }
 
 pub(super) fn mode_from_proto(mode: i32) -> Result<Mode> {
-    let mode = pb::AgentMode::try_from(mode)
-        .map_err(|_| Error::Protocol(format!("unknown Cursor agent mode: {mode}")))?;
+    let mode = match pb::AgentMode::try_from(mode) {
+        Ok(mode) => mode,
+        // 枚举里没有这个数：宁可降级成只读，也不能把未知/未来模式当成可执行工具的 Agent。
+        Err(_) => {
+            tracing::warn!(
+                mode,
+                "unknown Cursor agent mode, degrading to read-only Ask"
+            );
+            return Ok(Mode::Ask);
+        }
+    };
     match mode {
         pb::AgentMode::Agent => Ok(Mode::Agent),
         pb::AgentMode::Ask => Ok(Mode::Ask),
@@ -873,6 +907,7 @@ pub(super) fn mode_from_proto(mode: i32) -> Result<Mode> {
 fn exec_context(
     request: &pb::AgentRunRequest,
     request_context: &pb::RequestContext,
+    dynamic: &BTreeMap<String, (pb::McpToolDefinition, ToolDefinition)>,
     conversation_id: &ConversationId,
     model_id: &str,
     subagents_disabled: bool,
@@ -917,7 +952,7 @@ fn exec_context(
             .map(|env| env.workspace_paths.clone())
             .unwrap_or_default(),
         admin_command_denylist: request_context.admin_command_denylist.clone(),
-        mcp_routes: context::meta_mcp_routes(request_context),
+        mcp_routes: context::mcp_routes(request, request_context, dynamic),
     }
 }
 
@@ -956,6 +991,147 @@ mod tests {
         ]));
     }
 
+    /// 内置浏览器(cursor-ide-browser)以动态 MCP 定义送来,不在 meta descriptor 里;模型照
+    /// `CallMcpTool` 的写法按 server/toolName 调它时,也必须能路由到这份定义(issue #12)。
+    #[test]
+    fn dynamic_mcp_definitions_are_routable_through_call_mcp_tool() {
+        let request = pb::AgentRunRequest {
+            mcp_tools: Some(pb::McpTools {
+                mcp_tools: vec![pb::McpToolDefinition {
+                    name: "cursor-ide-browser-browser_tabs".into(),
+                    provider_identifier: "cursor-ide-browser".into(),
+                    tool_name: "browser_tabs".into(),
+                    description: "List browser tabs".into(),
+                    input_schema_json: Some(r#"{"type":"object"}"#.into()),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+        let request_context = pb::RequestContext::default();
+        let dynamic = context::dynamic_mcp(&request, &request_context).unwrap();
+        let exec = exec_context(
+            &request,
+            &request_context,
+            &dynamic,
+            &ConversationId::new("conversation".to_string()),
+            "model",
+            false,
+            &[],
+        );
+        let route = exec
+            .mcp_routes
+            .get(&("cursor-ide-browser".to_string(), "browser_tabs".to_string()))
+            .expect("dynamic MCP tool must have a CallMcpTool route");
+        assert_eq!(route.name, "cursor-ide-browser-browser_tabs");
+        assert_eq!(route.provider_identifier, "cursor-ide-browser");
+        assert_eq!(route.tool_name, "browser_tabs");
+    }
+
+    /// 官方客户端构造 `McpToolDefinition` 时，会用 `${serverIdentifier}-${toolName}` 作
+    /// `name`、用 `serverName` 作 `provider_identifier`（两者不一定相等）。模型按标识符调用
+    /// `CallMcpTool` 时也必须能命中同一条路由并把 `provider_identifier` 原样带回客户端。
+    #[test]
+    fn dynamic_mcp_routes_by_server_identifier_when_server_name_differs() {
+        let request = pb::AgentRunRequest {
+            mcp_tools: Some(pb::McpTools {
+                mcp_tools: vec![pb::McpToolDefinition {
+                    name: "cursor-ide-browser-browser_tabs".into(),
+                    provider_identifier: "Browser".into(),
+                    tool_name: "browser_tabs".into(),
+                    description: "List browser tabs".into(),
+                    input_schema_json: Some(r#"{"type":"object"}"#.into()),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+        let request_context = pb::RequestContext::default();
+        let dynamic = context::dynamic_mcp(&request, &request_context).unwrap();
+        let exec = exec_context(
+            &request,
+            &request_context,
+            &dynamic,
+            &ConversationId::new("conversation".to_string()),
+            "model",
+            false,
+            &[],
+        );
+        for key in ["cursor-ide-browser", "Browser"] {
+            let route = exec
+                .mcp_routes
+                .get(&(key.to_string(), "browser_tabs".to_string()))
+                .unwrap_or_else(|| panic!("expected route for server key {key}"));
+            assert_eq!(route.name, "cursor-ide-browser-browser_tabs");
+            assert_eq!(route.provider_identifier, "Browser");
+            assert_eq!(route.tool_name, "browser_tabs");
+        }
+    }
+
+    /// `mcpMetaToolOptions` 关闭时，描述符可能通过 `request_context.mcp_file_system_options`
+    /// 或 `request.mcp_file_system_options` 送达，两条路径都要能路由到 `CallMcpTool`。
+    #[test]
+    fn mcp_file_system_descriptors_are_routable_through_call_mcp_tool() {
+        let browser = pb::McpDescriptor {
+            server_identifier: "cursor-ide-browser".into(),
+            server_name: "Browser".into(),
+            tools: vec![pb::McpToolDescriptor {
+                tool_name: "browser_tabs".into(),
+                description: Some("List tabs".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let docs = pb::McpDescriptor {
+            server_identifier: "docs-server".into(),
+            server_name: String::new(),
+            tools: vec![pb::McpToolDescriptor {
+                tool_name: "search_docs".into(),
+                description: Some("Search docs".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = pb::AgentRunRequest {
+            mcp_file_system_options: Some(pb::McpFileSystemOptions {
+                enabled: true,
+                workspace_project_dir: "/tmp/ws".into(),
+                mcp_descriptors: vec![docs],
+            }),
+            ..Default::default()
+        };
+        let request_context = pb::RequestContext {
+            mcp_file_system_options: Some(pb::McpFileSystemOptions {
+                enabled: true,
+                workspace_project_dir: "/tmp/ws".into(),
+                mcp_descriptors: vec![browser],
+            }),
+            ..Default::default()
+        };
+        let exec = exec_context(
+            &request,
+            &request_context,
+            &BTreeMap::new(),
+            &ConversationId::new("conversation".to_string()),
+            "model",
+            false,
+            &[],
+        );
+        let browser_route = exec
+            .mcp_routes
+            .get(&("cursor-ide-browser".to_string(), "browser_tabs".to_string()))
+            .expect("request_context mcp_file_system_options must populate route");
+        assert_eq!(browser_route.provider_identifier, "Browser");
+        assert_eq!(browser_route.name, "cursor-ide-browser-browser_tabs");
+
+        let docs_route = exec
+            .mcp_routes
+            .get(&("docs-server".to_string(), "search_docs".to_string()))
+            .expect("request mcp_file_system_options must populate route");
+        assert_eq!(docs_route.provider_identifier, "docs-server");
+        assert_eq!(docs_route.name, "docs-server-search_docs");
+    }
+
     /// 客户端会发未指定/triage/project/custom 这几种模式,提示词资产里没有对应的一套。
     /// 它们不能让 run 在编译阶段失败:那样用户的消息连库都进不去,看起来像被吞了。
     #[test]
@@ -981,6 +1157,10 @@ mod tests {
         ] {
             assert_eq!(mode_from_proto(mode as i32).unwrap(), expected);
         }
-        assert!(mode_from_proto(99).is_err(), "未知数值仍应报协议错误");
+        assert_eq!(
+            mode_from_proto(99).unwrap(),
+            Mode::Ask,
+            "未知模式值必须降级到只读 Ask，不能被当成可执行工具的 Agent"
+        );
     }
 }

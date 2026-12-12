@@ -521,10 +521,11 @@ export interface StatisticsStorage {
 /**
  * 清理作用域。
  *
- * `web_cache` 只删抓取缓存文件，不碰数据库：它不该被"清理详细记录"顺手带走——用户点哪一个
- * 应该清哪一个。
+ * - `details`：只删请求/响应正文与追踪工件，保留调用摘要与概览统计；
+ * - `calls`：清空全部调用记录、运行追踪与关联明细，不动对话消息、模型与配置；
+ * - `web_cache`：只删抓取缓存文件，不碰数据库。
  */
-export type StatisticsStorageScope = "details" | "web_cache";
+export type StatisticsStorageScope = "details" | "calls" | "web_cache";
 
 
 export type ProxyMode = "default" | "custom" | "direct";
@@ -996,6 +997,49 @@ export interface CallDetail {
   } | null;
   /** 这个 run 触发过上下文压缩时的记录。 */
   compaction: CompactionRecord | null;
+}
+
+/**
+ * 调用记录一页的筛选条件。
+ *
+ * 筛选、分页与聚合都在服务端做：本地只拉最新一批再筛，会让「成功率」只是那一批的结论，
+ * 搜索也永远搜不到更早的调用。
+ */
+export interface CallPageQuery {
+  limit?: number;
+  offset?: number;
+  client?: string;
+  status?: "completed" | "failed" | "other";
+  route?: "byok" | "official";
+  model?: string;
+  from_ms?: number;
+  to_ms?: number;
+  q?: string;
+}
+
+/** 全匹配集的统计：翻到第几页，这几个数字都是同一份口径。 */
+export interface CallPageSummary {
+  calls: number;
+  completed: number;
+  average_duration_ms: number | null;
+  average_ttfb_ms: number | null;
+  total_tokens: number;
+}
+
+/** 模型下拉项；它不受当前模型筛选影响，否则选中一个就会把其他模型从下拉里挤掉。 */
+export interface CallModelOption {
+  value: string;
+  label: string;
+}
+
+/** 一页调用记录：当页行、全匹配集统计与模型下拉项。 */
+export interface CallPage {
+  items: LlmCall[];
+  total: number;
+  limit: number;
+  offset: number;
+  summary: CallPageSummary;
+  models: CallModelOption[];
 }
 
 const packagedDesktop = "__TAURI_INTERNALS__" in window
@@ -1537,6 +1581,7 @@ export interface AntigravityModelStatus {
   enabled: boolean;
   orchestrator: boolean;
   executor: boolean;
+  hasContextWindow: boolean;
 }
 
 export interface AntigravityStatus {
@@ -1576,7 +1621,8 @@ function usableAntigravityStatus(payload: unknown): AntigravityStatus {
       || typeof model.displayName !== "string"
       || typeof model.enabled !== "boolean"
       || typeof model.orchestrator !== "boolean"
-      || typeof model.executor !== "boolean";
+      || typeof model.executor !== "boolean"
+      || typeof model.hasContextWindow !== "boolean";
   };
   if (
     typeof status !== "object" || status === null
@@ -1591,6 +1637,28 @@ function usableAntigravityStatus(payload: unknown): AntigravityStatus {
     throw unusableRead("Antigravity 状态");
   }
   return status as AntigravityStatus;
+}
+
+/** 调用记录一页的请求：结构不对时按空页处理，不把渲染带崩。 */
+function usableCallPage(payload: unknown): CallPage {
+  if (typeof payload !== "object" || payload === null) throw unusableRead("调用记录分页");
+  const page = payload as Record<string, unknown>;
+  const summary = (typeof page.summary === "object" && page.summary !== null ? page.summary : {}) as Record<string, unknown>;
+  const numberOrNull = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
+  return {
+    items: usableRows<LlmCall>(page.items, "call_id", "调用记录").map(normalizeLlmCall),
+    total: numberOrNull(page.total) ?? 0,
+    limit: numberOrNull(page.limit) ?? 0,
+    offset: numberOrNull(page.offset) ?? 0,
+    summary: {
+      calls: numberOrNull(summary.calls) ?? 0,
+      completed: numberOrNull(summary.completed) ?? 0,
+      average_duration_ms: numberOrNull(summary.average_duration_ms),
+      average_ttfb_ms: numberOrNull(summary.average_ttfb_ms),
+      total_tokens: numberOrNull(summary.total_tokens) ?? 0,
+    },
+    models: usableRows<CallModelOption>(page.models, "value", "模型选项").map(option => ({ value: option.value, label: option.label || option.value })),
+  };
 }
 
 export const api = {
@@ -1610,12 +1678,14 @@ export const api = {
   // 连通性测试可能跑几十秒，关掉默认超时，沿用调用方传进来的取消信号。
   testModel: (hash: string, testId: string, signal?: AbortSignal) => request<ModelConnectivityResult>(`/models/${encodeURIComponent(hash)}/test/${encodeURIComponent(testId)}`, { method: "POST", signal, timeoutMs: null }),
   cancelModelTest: (hash: string, testId: string) => request<void>(`/models/${encodeURIComponent(hash)}/test/${encodeURIComponent(testId)}`, { method: "DELETE" }),
-  overview: (filter?: { startMs: number; endMs: number; modelHashes?: string[]; bucketMs?: number }, signal?: AbortSignal) => {
+  overview: (filter?: { startMs: number; endMs: number; modelHashes?: string[]; clientSource?: string; bucketMs?: number }, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (filter) {
       params.set("start_ms", String(filter.startMs));
       params.set("end_ms", String(filter.endMs));
       if (filter.modelHashes?.length) params.set("model_hashes", JSON.stringify(filter.modelHashes));
+      // 客户端来源是单选：不传就是全部客户端，和模型多选是两套语义。
+      if (filter.clientSource) params.set("client_source", filter.clientSource);
       if (filter.bucketMs) params.set("bucket_ms", String(filter.bucketMs));
     }
     const query = params.toString();
@@ -1723,7 +1793,19 @@ export const api = {
     await invoke("open_log_directory");
   },
   setCursorMode: (mode: CursorMode, force = false) => request<CursorHarnessStatus>("/harness/cursor/mode", { method: "PUT", body: JSON.stringify({ mode, force }) }),
+  /** 带本机代理环境变量启动 Cursor；`restart` 为真时先结束正在运行的那个。 */
+  launchCursor: (restart = true) => request<CursorHarnessStatus>("/harness/cursor/launch", { method: "POST", body: JSON.stringify({ restart }) }),
   calls: (signal?: AbortSignal) => request<unknown>("/llm-calls?limit=200", { signal }).then(rows => usableRows<LlmCall>(rows, "call_id", "调用记录").map(normalizeLlmCall)),
+  /** 服务端筛选 + 分页：返回当页行、全匹配集统计与模型下拉项。 */
+  callsPage: (query: CallPageQuery, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) {
+      if (typeof value === "undefined" || value === "") continue;
+      params.set(key, String(value));
+    }
+    const search = params.toString();
+    return request<unknown>(search ? `/llm-calls/page?${search}` : "/llm-calls/page", { signal }).then(usableCallPage);
+  },
   harnessCalls: (signal?: AbortSignal) => request<unknown>("/llm-calls?limit=200&per_client=true", { signal }).then(rows => usableRows<LlmCall>(rows, "call_id", "调用记录").map(normalizeLlmCall)),
   /**
    * 一次调用的完整记录。

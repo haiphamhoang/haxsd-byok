@@ -24,6 +24,9 @@ pub struct Store {
     /// 不该每次都重新解析 JSON。`Arc` 是必须的——`Store` 会按值克隆，克隆体必须共享同一份
     /// 缓存与同一个版本号。
     pub(crate) devin_settings_cache: std::sync::Arc<super::settings::DevinSettingsCache>,
+    /// 调用记录页的重计算结果缓存：页面每 2 秒轮询一次，统计与模型下拉不该每次都重算。
+    /// 同样必须是 `Arc`，克隆体共享同一份缓存与同一个版本号。
+    pub(crate) calls_cache: std::sync::Arc<super::calls_page::CallsPageCache>,
 }
 
 impl Store {
@@ -34,6 +37,10 @@ impl Store {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .pragma("journal_size_limit", "67108864")
+            // 8 条主连接各持一份缓存：-4096 页（约 4 MiB）合计约 32 MiB。以前是 -16384
+            // （约 16 MiB/连接），整个进程光页缓存就能涨到 140 MiB 以上。
+            .pragma("cache_size", "-4096")
+            .pragma("temp_store", "MEMORY")
             .busy_timeout(Duration::from_secs(5));
         let database_path = options.get_filename().to_owned();
         let is_new = !database_path.exists();
@@ -51,7 +58,8 @@ impl Store {
             SqlitePoolOptions::new()
                 .max_connections(1)
                 .after_release(|connection, _| Box::pin(connection_is_reusable(connection)))
-                .connect_with(options)
+                // 维护池只有一条连接，且只跑维护语句，不需要大页缓存。
+                .connect_with(options.pragma("cache_size", "-2048"))
                 .await?
         };
         // 新库在第一次建表前启用增量回收；既有库要等用户执行一次整库压缩才真正生效。
@@ -75,7 +83,13 @@ impl Store {
             devin_settings_cache: std::sync::Arc::new(
                 super::settings::DevinSettingsCache::default(),
             ),
+            calls_cache: std::sync::Arc::new(super::calls_page::CallsPageCache::default()),
         })
+    }
+
+    /// 调用记录或模型配置写过一次：让已缓存的统计、模型下拉与页数据全部失效。
+    pub(crate) fn bump_calls_revision(&self) {
+        self.calls_cache.bump();
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -225,5 +239,28 @@ mod tests {
             !connection_is_reusable(&mut stuck).await.unwrap(),
             "仍停在事务里的连接不能再交出去"
         );
+    }
+
+    #[tokio::test]
+    async fn connection_applies_performance_pragmas() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+
+        let cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+
+        assert_eq!(cache_size, -4_096);
+        assert_eq!(temp_store, 2);
     }
 }

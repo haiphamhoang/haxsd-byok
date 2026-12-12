@@ -34,7 +34,7 @@ pub fn stable_messages(
     }
     projected
         .iter()
-        .map(|message| serde_json::to_vec(&wire_message(message, model, None)?).map_err(Into::into))
+        .map(|message| wire_message_bytes(message, model, None))
         .collect::<std::result::Result<_, _>>()
 }
 
@@ -64,7 +64,7 @@ pub fn staged_tool_round(
                 .collect(),
         },
     };
-    Ok(serde_json::to_string(&wire_message(
+    wire_message_string(
         &message,
         model,
         Some(PendingContext {
@@ -73,7 +73,7 @@ pub fn staged_tool_round(
             started_at_ms,
             tool_calls: Some(calls),
         }),
-    )?)?)
+    )
 }
 
 pub fn staged_final(
@@ -90,7 +90,7 @@ pub fn staged_final(
         .ok_or_else(|| {
             Error::Protocol("final checkpoint stage is not an assistant message".into())
         })?;
-    Ok(serde_json::to_string(&wire_message(
+    wire_message_string(
         assistant,
         model,
         Some(PendingContext {
@@ -99,7 +99,7 @@ pub fn staged_final(
             started_at_ms,
             tool_calls: None,
         }),
-    )?)?)
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -110,18 +110,21 @@ pub(super) struct PendingContext<'a> {
     tool_calls: Option<&'a [ToolCall]>,
 }
 
-pub(super) fn wire_message(
+#[derive(serde::Serialize)]
+struct WireMessage {
+    role: &'static str,
+    content: Value,
+    id: String,
+    #[serde(rename = "providerOptions", skip_serializing_if = "Option::is_none")]
+    provider_options: Option<Value>,
+}
+
+fn wire_message_fields(
     message: &ProjectedMessage,
     model: &str,
     pending: Option<PendingContext<'_>>,
-) -> Result<Value> {
-    let mut root = Map::new();
-    root.insert(
-        "role".into(),
-        Value::String(role_name(&message.role).into()),
-    );
-    root.insert("content".into(), wire_content(&message.content, model)?);
-    root.insert("id".into(), Value::String(wire_message_id(message)));
+) -> Result<WireMessage> {
+    let mut provider_options = None;
     if let ProjectedContent::Assistant { calls, .. } = &message.content {
         let mut cursor = Map::new();
         if let Some(pending) = pending {
@@ -158,10 +161,47 @@ pub(super) fn wire_message(
             );
         }
         if !cursor.is_empty() {
-            root.insert("providerOptions".into(), json!({"cursor": cursor}));
+            provider_options = Some(json!({"cursor": cursor}));
         }
     }
-    Ok(Value::Object(root))
+    Ok(WireMessage {
+        role: role_name(&message.role),
+        content: wire_content(&message.content, model)?,
+        id: wire_message_id(message),
+        provider_options,
+    })
+}
+
+/// 序列化成客户端认得的字节形状。
+///
+/// 这里不能用 `serde_json::Value`：`serde_json` 未启用 `preserve_order` 时 `Map` 是
+/// `BTreeMap`，输出按字典序，`content` 会排到 `role` 前面。客户端 `engine.cjs` 的
+/// `Mb()` worktree reroot（`{"role":"user"` 前缀检查）与 `V7n()` 工具结果替换
+/// （`{"role":"tool"` 前缀检查）都依赖 `role` 排在首字段，所以必须用字段顺序固定的
+/// 结构体直接序列化。返回值给测试/解析用 `Value` 时仍走 `wire_message`。
+pub(super) fn wire_message_bytes(
+    message: &ProjectedMessage,
+    model: &str,
+    pending: Option<PendingContext<'_>>,
+) -> Result<Vec<u8>> {
+    serde_json::to_vec(&wire_message_fields(message, model, pending)?).map_err(Into::into)
+}
+
+pub(super) fn wire_message_string(
+    message: &ProjectedMessage,
+    model: &str,
+    pending: Option<PendingContext<'_>>,
+) -> Result<String> {
+    serde_json::to_string(&wire_message_fields(message, model, pending)?).map_err(Into::into)
+}
+
+#[cfg(test)]
+pub(super) fn wire_message(
+    message: &ProjectedMessage,
+    model: &str,
+    pending: Option<PendingContext<'_>>,
+) -> Result<Value> {
+    serde_json::to_value(wire_message_fields(message, model, pending)?).map_err(Into::into)
 }
 
 fn tool_identifier(name: &str, dynamic_tools: &HashSet<String>) -> String {
@@ -229,16 +269,34 @@ fn wire_content(content: &ProjectedContent, model: &str) -> Result<Value> {
             calls,
         } => {
             let mut parts = Vec::new();
-            if !thinking.is_empty() || replay_state.is_some() {
-                let mut reasoning = json!({
-                    "type": "reasoning",
-                    "text": thinking,
-                    "providerOptions": {"cursor": {"modelName": model}},
-                });
-                if let Some(replay_state) = replay_state {
-                    reasoning["signature"] = Value::String(encode_replay_state(replay_state)?);
+            let signatures = replay_state
+                .as_ref()
+                .map(encode_replay_signatures)
+                .transpose()?
+                .unwrap_or_default();
+            if !thinking.is_empty() || !signatures.is_empty() {
+                if signatures.len() <= 1 {
+                    let mut reasoning = json!({
+                        "type": "reasoning",
+                        "text": thinking,
+                        "providerOptions": {"cursor": {"modelName": model}},
+                    });
+                    if let Some(signature) = signatures.first() {
+                        reasoning["signature"] = Value::String(signature.clone());
+                    }
+                    parts.push(reasoning);
+                } else {
+                    // 多段 opaque 签名：一段一个 reasoning 分片，签名原样逐字节保留。
+                    // 思考正文挂在第一片上，hydrate 时按序拼回去。
+                    for (index, signature) in signatures.iter().enumerate() {
+                        parts.push(json!({
+                            "type": "reasoning",
+                            "text": if index == 0 { thinking.clone() } else { String::new() },
+                            "signature": signature,
+                            "providerOptions": {"cursor": {"modelName": model}},
+                        }));
+                    }
                 }
-                parts.push(reasoning);
             }
             if !text.is_empty() {
                 parts.push(json!({"type":"text", "text":text}));
@@ -264,13 +322,34 @@ fn wire_content(content: &ProjectedContent, model: &str) -> Result<Value> {
     })
 }
 
+/// 要写进 `reasoning` 分片的签名列表。
+///
+/// `cursor_opaque` 可能是多段（每段一个原样字符串），其余来源永远是一个信封串：
+/// `anthropic` / `openai_responses` 的多个推理段已经在解码时合并进同一个 `value`，
+/// 整体 base64 回放即可。
+fn encode_replay_signatures(
+    replay_state: &crate::model::ProviderReplayState,
+) -> Result<Vec<String>> {
+    let segments = replay_state.opaque_segments();
+    if segments.len() > 1 {
+        return Ok(segments);
+    }
+    Ok(vec![encode_replay_state(replay_state)?])
+}
+
 fn encode_replay_state(replay_state: &crate::model::ProviderReplayState) -> Result<String> {
     if replay_state.provider_kind == "cursor_opaque" {
-        return replay_state
-            .value
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| Error::Protocol("Cursor opaque replay state is not a string".into()));
+        // 单段签名保持原来的字符串形态；多段已由 `encode_replay_signatures` 拆开。
+        return match &replay_state.value {
+            Value::String(segment) => Ok(segment.clone()),
+            _ => replay_state
+                .opaque_segments()
+                .first()
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Protocol("Cursor opaque replay state is not a string".into())
+                }),
+        };
     }
     Ok(format!(
         "{REPLAY_ENVELOPE_PREFIX}{}",

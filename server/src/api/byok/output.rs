@@ -68,7 +68,7 @@ impl Output {
         }
     }
 
-    fn json(&self, protocol: Protocol, id: &str, model: &str) -> Value {
+    fn json(&self, protocol: Protocol, id: &str, model: &str) -> Result<Value> {
         let created = chrono::Utc::now().timestamp();
         let usage = self.usage_json(protocol);
         let finish = match self.finish.unwrap_or(FinishReason::Stop) {
@@ -76,7 +76,7 @@ impl Output {
             FinishReason::Length => "length",
             FinishReason::ToolUse => "tool_calls",
         };
-        match protocol {
+        Ok(match protocol {
             Protocol::Chat => {
                 let mut message = json!({"role":"assistant","content":self.text});
                 if !self.thinking.is_empty() {
@@ -94,24 +94,8 @@ impl Output {
                     "choices":[{"index":0,"message":message,"finish_reason":finish}],
                     "usage":usage})
             }
-            Protocol::Responses => {
-                let mut items = Vec::new();
-                if !self.thinking.is_empty() {
-                    items.push(
-                        json!({"id":format!("rs_{id}"),"type":"reasoning","status":"completed",
-                        "summary":[{"type":"summary_text","text":self.thinking}]}),
-                    );
-                }
-                if !self.text.is_empty() {
-                    items.push(json!({"id":format!("msg_{id}"),"type":"message","status":"completed",
-                    "role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}));
-                }
-                items.extend(self.tools.values().map(|tool| json!({"type":"function_call","id":format!("fc_{}",tool.id),
-                    "call_id":tool.id,"name":tool.name,"arguments":tool.arguments,"status":"completed"})));
-                json!({"id":id,"object":"response","created_at":created,"status":"completed","model":model,
-                    "output":items,"output_text":self.text,
-                    "usage":usage})
-            }
+            // 工具参数在 Responses 里只是字符串，由客户端自己解析：这里不替它判死。
+            Protocol::Responses => self.responses_json(id, model),
             Protocol::Messages => {
                 let mut content = Vec::new();
                 if !self.thinking.is_empty() {
@@ -120,15 +104,54 @@ impl Output {
                 if !self.text.is_empty() {
                     content.push(json!({"type":"text","text":self.text}));
                 }
-                content.extend(self.tools.values().map(|tool| {
-                    json!({"type":"tool_use","id":tool.id,"name":tool.name,
-                    "input":serde_json::from_str::<Value>(&tool.arguments).unwrap_or(json!({}))})
-                }));
+                // Anthropic 的 tool_use.input 是对象：把非法参数伪装成 `{}` 会把真实的
+                // 协议错误（上游发了几块拼不起的 JSON）藏起来，客户端只会看到一次“空参数”
+                // 工具调用。宁可这轮报错，也不交出错误内容。
+                for tool in self.tools.values() {
+                    let input = if tool.arguments.trim().is_empty() {
+                        json!({})
+                    } else {
+                        match serde_json::from_str::<Value>(&tool.arguments) {
+                            Ok(value @ Value::Object(_)) => value,
+                            Ok(_) | Err(_) => {
+                                return Err(Error::Provider(format!(
+                                    "invalid tool arguments JSON for tool '{}'",
+                                    tool.name
+                                )));
+                            }
+                        }
+                    };
+                    content.push(json!({"type":"tool_use","id":tool.id,"name":tool.name,
+                        "input":input}));
+                }
                 json!({"id":id,"type":"message","role":"assistant","model":model,"content":content,
                     "stop_reason":if self.tools.is_empty() { match self.finish { Some(FinishReason::Length) => "max_tokens", _ => "end_turn" } } else { "tool_use" },
                     "stop_sequence":null,"usage":usage})
             }
+        })
+    }
+
+    /// Responses 的非流式与非增量事件共用这一份回包：它不报错，所以既给 `json` 用，
+    /// 也给 `response.completed` 事件用。
+    fn responses_json(&self, id: &str, model: &str) -> Value {
+        let mut items = Vec::new();
+        if !self.thinking.is_empty() {
+            items.push(
+                json!({"id":format!("rs_{id}"),"type":"reasoning","status":"completed",
+                "summary":[{"type":"summary_text","text":self.thinking}]}),
+            );
         }
+        if !self.text.is_empty() {
+            items.push(json!({"id":format!("msg_{id}"),"type":"message","status":"completed",
+            "role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}));
+        }
+        items.extend(self.tools.values().map(|tool| {
+            json!({"type":"function_call","id":format!("fc_{}",tool.id),
+            "call_id":tool.id,"name":tool.name,"arguments":tool.arguments,"status":"completed"})
+        }));
+        json!({"id":id,"object":"response","created_at":chrono::Utc::now().timestamp(),
+            "status":"completed","model":model,"output":items,"output_text":self.text,
+            "usage":self.usage_json(Protocol::Responses)})
     }
 
     fn usage_json(&self, protocol: Protocol) -> Value {
@@ -198,7 +221,7 @@ pub(super) async fn complete(
             "model stream ended without completion".into(),
         ));
     }
-    Ok(Json(output.json(protocol, id, model)))
+    Ok(Json(output.json(protocol, id, model)?))
 }
 
 struct CancelOnDrop(CancellationToken);
@@ -308,18 +331,70 @@ pub(super) fn streamed(
                     }
                 }
                 Err(error) => {
-                    yield Ok(Event::default().event("error").data(json!({"error":{"message":error.to_string(),"type":"upstream_error"}}).to_string()));
+                    for (name, value) in stream_error_events(protocol, &id, &model, "upstream_error", &error.to_string()) {
+                        yield Ok(Event::default().event(name).data(value.to_string()));
+                    }
                     return;
                 }
             }
         }
-        if output.finish.is_some() && matches!(protocol, Protocol::Chat) {
+        // provider 安静地 EOF 而没有 `Done`：以前这里只是关掉 SSE，客户端永远等不到
+        // 终止信号（Responses/Anthropic 甚至没有任何终止事件），调用记录与用户看到
+        // 的状态对不上。三种协议统一给一个明确的 incomplete_stream 错误，Chat 也不能
+        // 再补一个 `[DONE]` 把不完整的回答说成正常结束。
+        if output.finish.is_none() {
+            for (name, value) in stream_error_events(protocol, &id, &model, "incomplete_stream", "model stream ended without completion") {
+                yield Ok(Event::default().event(name).data(value.to_string()));
+            }
+            return;
+        }
+        if matches!(protocol, Protocol::Chat) {
             yield Ok(Event::default().data("[DONE]"));
         }
     };
     Sse::new(events)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// 流式路径上的错误事件。三种协议各有一套形状，但语义必须一致：客户端收到它就该
+/// 认定这一轮失败了，而不是继续等一个永远不来的终止事件。
+///
+/// Responses 多给一条 `response.failed`：它按事件驱动状态机，只有 `error` 会让界面
+/// 停在 `in_progress`。
+fn stream_error_events(
+    protocol: Protocol,
+    id: &str,
+    model: &str,
+    error_type: &str,
+    message: &str,
+) -> Vec<(&'static str, Value)> {
+    match protocol {
+        Protocol::Chat => vec![(
+            "error",
+            json!({"error": {"message": message, "type": error_type}}),
+        )],
+        Protocol::Responses => vec![
+            (
+                "error",
+                json!({"type": "error", "error": {"type": error_type, "message": message}}),
+            ),
+            (
+                "response.failed",
+                json!({"type": "response.failed", "response": {
+                    "id": id,
+                    "object": "response",
+                    "status": "failed",
+                    "model": model,
+                    "error": {"code": error_type, "message": message},
+                }}),
+            ),
+        ],
+        Protocol::Messages => vec![(
+            "error",
+            json!({"type": "error", "error": {"type": error_type, "message": message}}),
+        )],
+    }
 }
 
 fn chat_chunk(id: &str, model: &str, delta: Value, finish: Value) -> Value {
@@ -480,7 +555,7 @@ fn stream_events(
             }
             ModelEvent::Done(_) => vec![(
                 "response.completed",
-                json!({"type":"response.completed","response":output.json(protocol,id,model)}),
+                json!({"type":"response.completed","response":output.responses_json(id,model)}),
             )],
             _ => Vec::new(),
         },
@@ -588,5 +663,153 @@ fn stream_events(
             }
             _ => Vec::new(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(arguments: &str) -> Output {
+        let mut output = Output {
+            finish: Some(FinishReason::ToolUse),
+            ..Default::default()
+        };
+        output.tools.insert(
+            0,
+            ToolOutput {
+                id: "toolu_1".into(),
+                name: "Bash".into(),
+                arguments: arguments.into(),
+            },
+        );
+        output
+    }
+
+    /// Anthropic 的 `tool_use.input` 是对象：拼不起的 JSON 必须报错，而不是伪装成 `{}`
+    /// 让客户端以为模型调了一次空参数的工具。
+    #[test]
+    fn messages_rejects_tool_arguments_that_are_not_a_json_object() {
+        for arguments in ["{not-json", "[1,2]", "\"text\"", "42"] {
+            let error = tool(arguments)
+                .json(Protocol::Messages, "msg_1", "claude-x")
+                .expect_err("invalid tool arguments must fail");
+            assert!(
+                matches!(&error, Error::Provider(message) if message.contains("Bash")),
+                "unexpected error for {arguments}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_errors_carry_a_failed_response_event() {
+        let events = stream_error_events(
+            Protocol::Responses,
+            "resp_1",
+            "m",
+            "incomplete_stream",
+            "ended",
+        );
+        assert_eq!(events[0].0, "error");
+        assert_eq!(events[0].1["error"]["type"], "incomplete_stream");
+        assert_eq!(events[1].0, "response.failed");
+        assert_eq!(events[1].1["response"]["status"], "failed");
+        assert_eq!(events[1].1["response"]["id"], "resp_1");
+    }
+
+    /// 流式响应必须自己给出终止信号：正常结束走 `Done`，安静 EOF 与上游错误都必须是
+    /// 显式错误事件，而不是把 SSE 关掉让客户端一直等。
+    async fn collect_stream(protocol: Protocol, events: Vec<Result<ModelEvent>>) -> Vec<String> {
+        let stream: ProviderStream = Box::pin(futures_util::stream::iter(events));
+        let response = streamed(
+            protocol,
+            stream,
+            CancellationToken::new(),
+            "id_1".into(),
+            "m".into(),
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes)
+            .split("\n\n")
+            .filter(|chunk| !chunk.trim().is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn eof_without_done_is_reported_as_an_incomplete_stream() {
+        for protocol in [Protocol::Chat, Protocol::Responses, Protocol::Messages] {
+            let chunks =
+                collect_stream(protocol, vec![Ok(ModelEvent::TextDelta("hi".into()))]).await;
+            let joined = chunks.join("\n\n");
+            assert!(
+                chunks
+                    .iter()
+                    .any(|chunk| chunk.contains("event: error")
+                        && chunk.contains("incomplete_stream")),
+                "missing incomplete_stream error: {joined}"
+            );
+            assert!(
+                !joined.contains("[DONE]"),
+                "不能把不完整的流说成正常结束: {joined}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_stream_terminates_without_an_error_event() {
+        let chunks = collect_stream(
+            Protocol::Chat,
+            vec![
+                Ok(ModelEvent::TextDelta("hi".into())),
+                Ok(ModelEvent::Done(FinishReason::Stop)),
+            ],
+        )
+        .await;
+        let joined = chunks.join("\n\n");
+        assert!(joined.contains("[DONE]"), "{joined}");
+        assert!(!joined.contains("incomplete_stream"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn an_upstream_error_becomes_a_protocol_native_error_event() {
+        for (protocol, expected) in [
+            (Protocol::Chat, "upstream_error"),
+            (Protocol::Responses, "response.failed"),
+            (Protocol::Messages, "upstream_error"),
+        ] {
+            let chunks = collect_stream(protocol, vec![Err(Error::Provider("boom".into()))]).await;
+            let joined = chunks.join("\n\n");
+            assert!(joined.contains(expected), "{protocol:?}: {joined}");
+            assert!(joined.contains("boom"), "{protocol:?}: {joined}");
+        }
+    }
+
+    #[test]
+    fn messages_treats_empty_tool_arguments_as_an_empty_object() {
+        let value = tool("   ")
+            .json(Protocol::Messages, "msg_1", "claude-x")
+            .unwrap();
+        assert_eq!(value["content"][0]["input"], json!({}));
+    }
+
+    /// Chat 与 Responses 的 `arguments` 本来就是字符串，非法 JSON 由客户端自己解释，
+    /// 这里不能替它判死。
+    #[test]
+    fn chat_and_responses_pass_tool_arguments_through_as_text() {
+        let chat = tool("{not-json")
+            .json(Protocol::Chat, "chat_1", "m")
+            .unwrap();
+        assert_eq!(
+            chat["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            json!("{not-json")
+        );
+
+        let responses = tool("{not-json")
+            .json(Protocol::Responses, "resp_1", "m")
+            .unwrap();
+        assert_eq!(responses["output"][0]["arguments"], json!("{not-json"));
     }
 }

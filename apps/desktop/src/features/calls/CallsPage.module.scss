@@ -20,13 +20,6 @@
   padding: var(--oa-space-3) var(--oa-card-padding);
 }
 
-/* 统计条只覆盖已加载的那一批记录时，说明写在数字下面，而不是让读者自己推断。 */
-.summaryNote {
-  display: block;
-  margin-top: var(--oa-space-2);
-  color: var(--vscode-descriptionForeground);
-}
-
 .toolbar {
   flex: 0 0 auto;
   display: flex;
@@ -53,6 +46,30 @@
   flex: 0 0 170px;
 }
 
+/* 拉取失败时明确说出"你看到的是旧数据"：不加这一段，页面看起来和实时刷新一模一样。 */
+.errorBanner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--oa-space-2);
+  padding: var(--oa-space-2) var(--oa-space-3);
+  color: var(--vscode-errorForeground, #f48771);
+  background: var(--oa-surface-raised);
+  border: 1px solid var(--oa-border);
+  border-radius: var(--oa-card-radius);
+  line-height: 1.4;
+}
+
+.errorBannerText {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.errorBannerRetry {
+  flex: 0 0 auto;
+}
+
 .tableRegion {
   flex: 1 1 auto;
   min-height: 0;
@@ -74,6 +91,17 @@
   display: grid;
   align-content: start;
   padding: var(--oa-space-4);
+}
+
+.confirmContent {
+  display: grid;
+  gap: var(--oa-space-2);
+  color: var(--vscode-descriptionForeground);
+  line-height: 1.5;
+
+  small[role="alert"] {
+    color: var(--vscode-errorForeground, #f48771);
+  }
 }
 
 @media (max-width: 900px) {
